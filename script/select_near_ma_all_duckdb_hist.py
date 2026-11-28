@@ -1,4 +1,4 @@
-"""全市场成本均线选股：从 ``vnpy.duckdb`` 日线按天回放近一年。
+"""全市场成本均线选股：从 ``vnpy.duckdb`` 日线按给定起止日回放。
 
 打分规则、均线日期、腰斩过滤、入库表与 ``select_near_ma_all_xtquant.py`` /
 ``select_near_ma_xtquant.py`` 完全相同（复用 ``_score_symbol`` / ``_save_results``），
@@ -6,13 +6,11 @@
 
 - **取数**：读 DataManager 的 ``dbbardata``（``interval=d``），不走 BigQMT / xtquant；
 - **调度**：启动后立刻按交易日逐日回放，跑完结束（不做 16:00 循环）；
-- **区间**：默认回放「库内最新日线日」往前约一年的每个交易日；
-- **落库**：仍写入 SqlApp 的 ``stock_near_ma``（默认与行情同库 ``vnpy.duckdb``），
-  ``sector_name=沪深A股``，按 ``(trade_date, sector_name, code)`` 幂等覆盖。
+- **区间**：``run(start_date, end_date)`` 两个 YYYYMMDD 字符串，ScriptTrader 按默认值反射成参数；
+- **名称**：只通过 ``main_engine.get_contract`` 读取 vnpy_xt 连接时已推送的合约名。名称含 ST 的按当前名称剔除；
+- **落库**：写入 SqlApp 的 ``stock_near_ma``，``sector_name=沪深A股``，同日同板块整日覆盖。
 
-用法：在 ScriptTrader 里加载本脚本后点运行；可选参数 ``lookback_days`` /
-``start_date`` / ``end_date`` / ``skip_existing``（见 ``run`` 签名，界面可改）。
-指定 ``start_date``/``end_date``（YYYYMMDD）时按区间回放，忽略 ``lookback_days``。
+先连上 vnpy_xt，等合约推送完成后再运行。
 """
 
 # pylint: disable=protected-access
@@ -21,7 +19,7 @@ from __future__ import annotations
 import sys
 import traceback
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -44,40 +42,14 @@ if TYPE_CHECKING:
 
 SECTOR_NAME: str = PRIMARY_SECTOR
 EXCLUDE_CODE_PREFIXES: tuple[str, ...] = ("688", "689")
-
-# 回放窗口：相对库内最新日线日往前多少个自然日（约一年）。
-LOOKBACK_DAYS: int = 365
-# 已有同交易日同板块结果时是否跳过（便于中断后续跑）。
-SKIP_EXISTING: bool = True
-
-_TRUE_TEXT: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
-_FALSE_TEXT: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off"})
+# ScriptTrader 反射 run() 的默认值；界面里改成别的 YYYYMMDD 即可。
+DEFAULT_START_DATE: str = "20251115"
+DEFAULT_END_DATE: str = "20261127"
 
 _EXCHANGE_TO_XT: dict[str, str] = {
     Exchange.SSE.value: ".SH",
     Exchange.SZSE.value: ".SZ",
 }
-
-
-def _coerce_bool(value: Any, default: bool) -> bool:
-    """ScriptTrader 参数常经文本框回传，显式解析 bool。"""
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    text: str = str(value).strip().lower()
-    if text in _TRUE_TEXT:
-        return True
-    if text in _FALSE_TEXT:
-        return False
-    return default
-
-
-def _coerce_int(value: Any, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def _to_xt_code(symbol: str, exchange: str) -> str | None:
@@ -90,41 +62,62 @@ def _to_xt_code(symbol: str, exchange: str) -> str | None:
     return f"{symbol}{suffix}"
 
 
-def _get_contract_names(engine: ScriptEngine) -> dict[str, str]:
-    """MainEngine 合约表 → {xt_code: name}；无网关时返回空（名称落空串，不挡回放）。"""
-    from vnpy.trader.constant import Exchange as Ex
+_XT_SUFFIX_TO_EXCHANGE: dict[str, Exchange] = {
+    "SH": Exchange.SSE,
+    "SZ": Exchange.SZSE,
+}
 
-    xt_suffix: dict[Ex, str] = {Ex.SSE: ".SH", Ex.SZSE: ".SZ"}
+
+def _contract_name(engine: ScriptEngine, xt_code: str) -> str:
+    """``600000.SH`` → ``main_engine.get_contract('600000.SSE')`` 的名称。"""
+    symbol, _, suffix = xt_code.partition(".")
+    exchange: Exchange | None = _XT_SUFFIX_TO_EXCHANGE.get(suffix)
+    if exchange is None or not symbol:
+        return ""
+    contract = engine.main_engine.get_contract(f"{symbol}.{exchange.value}")
+    if contract is None:
+        return ""
+    return str(contract.name or "").strip()
+
+
+def _load_names(engine: ScriptEngine, codes: list[str]) -> dict[str, str]:
+    """名称只来自 vnpy_xt 连接时已经推到 MainEngine 的合约。"""
     names: dict[str, str] = {}
-    for contract in engine.main_engine.get_all_contracts():
-        suffix: str | None = xt_suffix.get(contract.exchange)
-        if suffix is None or not contract.name:
-            continue
-        names[f"{contract.symbol}{suffix}"] = contract.name
+    for code in codes:
+        name: str = _contract_name(engine, code)
+        if name:
+            names[code] = name
+    covered: int = len(names)
+    engine.write_log(f"main_engine.get_contract 读到名称 {covered}/{len(codes)}")
+    if covered == 0:
+        raise RuntimeError(
+            "没有读到合约名称。请先连接 vnpy_xt，等合约推送完成后再运行。"
+        )
     return names
 
 
 def _build_universe(
     engine: ScriptEngine,
     codes: list[str],
+    names: dict[str, str],
 ) -> list[tuple[str, str]]:
-    """构造 ``[(code, name)]``；合约表有则填名并可选剔 ST，否则 name 为空仍保留。"""
-    names: dict[str, str] = _get_contract_names(engine)
+    """用网关当前名称填 name，并按名称里的 ST 剔除。"""
     kept: list[tuple[str, str]] = []
     skipped_st: int = 0
+    missing_name: int = 0
     for code in codes:
         name: str = names.get(code, "")
-        if ma.EXCLUDE_ST and name and "ST" in name.upper():
+        if not name:
+            missing_name += 1
+        elif ma.EXCLUDE_ST and "ST" in name.upper():
             skipped_st += 1
             continue
         kept.append((code, name))
-    if skipped_st:
-        engine.write_log(f"按合约名剔除 ST/*ST：{skipped_st} 个")
-    if not names:
-        engine.write_log(
-            "MainEngine 合约表为空：名称列将写空；未做 ST 过滤"
-            "（建议入口加载会推送合约的行情网关）"
-        )
+    engine.write_log(
+        f"名称覆盖 {len(codes) - missing_name}/{len(codes)}，"
+        f"按当前合约名剔除 ST/*ST {skipped_st} 个，"
+        f"无名称保留 {missing_name} 个"
+    )
     return kept
 
 
@@ -213,20 +206,6 @@ def _build_calendar(series_map: dict[str, pd.DataFrame]) -> list[str]:
     return sorted(dates)
 
 
-def _existing_trade_dates(sql_engine: SqlEngine, driver: str, sector_name: str) -> set[str]:
-    """已写入 ``stock_near_ma`` 的交易日集合（同板块）。"""
-    ph: str = "?" if driver in ("sqlite", "duckdb") else "%s"
-    result = sql_engine.query(
-        f"SELECT DISTINCT trade_date FROM {ma.TABLE_NAME} "
-        f"WHERE sector_name = {ph}",
-        (sector_name,),
-        max_rows=None,
-    )
-    if result.error:
-        return set()
-    return {str(row[0]) for row in result.rows if row and row[0]}
-
-
 def _score_one_day(
     engine: ScriptEngine,
     series_map: dict[str, pd.DataFrame],
@@ -271,13 +250,10 @@ def _normalize_ymd(value: Any) -> str:
 
 def _run_hist(
     engine: ScriptEngine,
-    *,
-    lookback_days: int,
-    skip_existing: bool,
-    start_date: str = "",
-    end_date: str = "",
+    start_date: str,
+    end_date: str,
 ) -> None:
-    """按天回放并落库；可指定区间或 lookback。"""
+    """按 ``start_date``～``end_date`` 逐日回放并落库。"""
     sql_engine: SqlEngine | None = engine.main_engine.get_engine(APP_NAME)
     if sql_engine is None:
         raise RuntimeError(
@@ -286,18 +262,14 @@ def _run_hist(
     driver: str = getattr(sql_engine.database, "driver_name", "sqlite")
     engine.write_log(f"SqlApp 已就绪，驱动={driver}；行情源=vnpy.duckdb.dbbardata")
 
-    start_date = _normalize_ymd(start_date)
-    end_date = _normalize_ymd(end_date)
+    if end_date < start_date:
+        raise RuntimeError(f"结束日 {end_date} 早于开始日 {start_date}")
 
     # 均线窗口起点可能早于回放起点，取数从最早 FIXED_DATE 开始。
     data_start: datetime = datetime.strptime(min(ma.FIXED_DATES), "%Y%m%d")
-    data_end: datetime = datetime.now().replace(
-        hour=23, minute=59, second=59, microsecond=0
+    data_end: datetime = datetime.strptime(end_date, "%Y%m%d").replace(
+        hour=23, minute=59, second=59
     )
-    if end_date:
-        data_end = datetime.strptime(end_date, "%Y%m%d").replace(
-            hour=23, minute=59, second=59
-        )
 
     series_map: dict[str, pd.DataFrame] = _load_series_from_duckdb(
         engine, sql_engine, data_start, data_end
@@ -305,8 +277,9 @@ def _run_hist(
     if not series_map:
         raise RuntimeError("vnpy.duckdb 无可用沪深日线，请先用 DataManager 写入 dbbardata")
 
+    names: dict[str, str] = _load_names(engine, sorted(series_map.keys()))
     universe: list[tuple[str, str]] = _build_universe(
-        engine, sorted(series_map.keys())
+        engine, sorted(series_map.keys()), names
     )
     name_map: dict[str, str] = dict(universe)
     # 合约表剔 ST 后，series 也跟着缩；无名称时 universe≈全量 keys。
@@ -327,34 +300,16 @@ def _run_hist(
         missing = [d for d in ma.FIXED_DATES if d not in window_start]
         raise RuntimeError(f"交易日历覆盖不足，缺均线起点：{missing}")
 
-    if start_date or end_date:
-        lo: str = start_date or calendar[0]
-        hi: str = end_date or calendar[-1]
-        trade_dates: list[str] = [d for d in calendar if lo <= d <= hi]
-        range_desc: str = f"区间 {lo}~{hi}"
-    else:
-        latest: str = calendar[-1]
-        hist_floor: str = (
-            datetime.strptime(latest, "%Y%m%d") - timedelta(days=lookback_days)
-        ).strftime("%Y%m%d")
-        trade_dates = [d for d in calendar if d >= hist_floor]
-        range_desc = f"lookback={lookback_days}"
+    trade_dates: list[str] = [d for d in calendar if start_date <= d <= end_date]
     if not trade_dates:
-        raise RuntimeError(f"回放区间无交易日（{range_desc}）")
+        raise RuntimeError(f"回放区间无交易日（{start_date}~{end_date}）")
     engine.write_log(
         f"交易日历 {len(calendar)} 日；回放 {len(trade_dates)} 日"
-        f"（{trade_dates[0]} ~ {trade_dates[-1]}，{range_desc}）"
+        f"（{trade_dates[0]} ~ {trade_dates[-1]}）"
     )
-
-    done: set[str] = set()
-    if skip_existing:
-        done = _existing_trade_dates(sql_engine, driver, SECTOR_NAME)
-        if done:
-            engine.write_log(f"已存在结果 {len(done)} 个交易日，将跳过")
 
     total_days: int = len(trade_dates)
     written_days: int = 0
-    skipped_days: int = 0
     empty_days: int = 0
 
     for index, trade_date in enumerate(trade_dates, start=1):
@@ -363,63 +318,52 @@ def _run_hist(
                 f"回放已停止：{index - 1}/{total_days}，已写入 {written_days} 日"
             )
             return
-        if trade_date in done:
-            skipped_days += 1
-            continue
-
         top: list[dict[str, Any]] = _score_one_day(
             engine, series_map, name_map, trade_date, window_start
         )
+        # 先删掉该日该板块的旧行再写入；当天一只都没有时也删，避免重跑留下上次的结果。
+        ma._save_results(sql_engine, driver, trade_date, SECTOR_NAME, top, engine)
         if not top:
             empty_days += 1
         else:
-            ma._save_results(sql_engine, driver, trade_date, SECTOR_NAME, top, engine)
             written_days += 1
 
         if index % 20 == 0 or index == total_days:
             engine.write_log(
                 f"回放进度：{index}/{total_days}（写入 {written_days}，"
-                f"跳过 {skipped_days}，空选 {empty_days}），当前 T={trade_date}"
+                f"空选 {empty_days}），当前 T={trade_date}"
             )
 
     engine.write_log(
-        f"回放完成：写入 {written_days} 日，跳过已有 {skipped_days} 日，"
-        f"空选 {empty_days} 日，表={ma.TABLE_NAME}，板块={SECTOR_NAME}"
+        f"回放完成：写入 {written_days} 日，空选 {empty_days} 日，"
+        f"表={ma.TABLE_NAME}，板块={SECTOR_NAME}"
     )
 
 
 def run(
     engine: ScriptEngine,
-    lookback_days: int = LOOKBACK_DAYS,
-    skip_existing: bool = SKIP_EXISTING,
-    start_date: str = "",
-    end_date: str = "",
+    start_date: str = DEFAULT_START_DATE,
+    end_date: str = DEFAULT_END_DATE,
 ) -> None:
-    """ScriptTrader 入口：从 duckdb 按天回放成本均线选股后退出。"""
-    days: int = _coerce_int(lookback_days, LOOKBACK_DAYS)
-    skip: bool = _coerce_bool(skip_existing, SKIP_EXISTING)
+    """ScriptTrader 入口。两个参数都是 YYYYMMDD 字符串，界面按 str 列出。"""
     start: str = _normalize_ymd(start_date)
     end: str = _normalize_ymd(end_date)
     engine.write_log(
-        f"duckdb 历史回放启动：标的池={SECTOR_NAME}，lookback_days={days}，"
-        f"start_date={start or '-'}，end_date={end or '-'}，"
-        f"skip_existing={skip}，数据源=vnpy.duckdb，跑完即结束"
+        f"duckdb 历史回放启动：标的池={SECTOR_NAME}，"
+        f"start_date={start}，end_date={end}，数据源=vnpy.duckdb"
     )
     try:
-        _run_hist(
-            engine,
-            lookback_days=days,
-            skip_existing=skip,
-            start_date=start,
-            end_date=end,
-        )
+        _run_hist(engine, start, end)
     except Exception:  # noqa: BLE001 - 异常打日志后正常结束脚本
         engine.write_log(f"回放异常：\n{traceback.format_exc()}")
     engine.write_log("duckdb 历史回放结束")
 
 
 def _cli_main() -> None:
-    """命令行直接跑：``python select_near_ma_all_duckdb_hist.py 20260901 20261031``。"""
+    """命令行直接跑：``python select_near_ma_all_duckdb_hist.py 20251115 20261127``。
+
+    命令行没有 vnpy_xt 推送的合约，读不到名称。要带名称请在 ScriptTrader 里连上网关再运行。
+    """
     import argparse
 
     from vnpy.event import EventEngine
@@ -428,14 +372,8 @@ def _cli_main() -> None:
     from vnpy_sqlapp import SqlApp
 
     parser = argparse.ArgumentParser(description="duckdb 成本均线历史回放")
-    parser.add_argument("start_date", nargs="?", default="20260901")
-    parser.add_argument("end_date", nargs="?", default="20261031")
-    parser.add_argument(
-        "--skip-existing",
-        action="store_true",
-        default=False,
-        help="跳过 stock_near_ma 已有同日同板块结果",
-    )
+    parser.add_argument("start_date", nargs="?", default=DEFAULT_START_DATE)
+    parser.add_argument("end_date", nargs="?", default=DEFAULT_END_DATE)
     args = parser.parse_args()
 
     event_engine = EventEngine()
@@ -455,7 +393,6 @@ def _cli_main() -> None:
             script_engine,
             start_date=args.start_date,
             end_date=args.end_date,
-            skip_existing=args.skip_existing,
         )
     finally:
         script_engine.script_active_flags[cli_name] = False
