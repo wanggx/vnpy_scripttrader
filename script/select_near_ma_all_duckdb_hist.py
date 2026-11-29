@@ -6,7 +6,7 @@
 
 - **取数**：读 DataManager 的 ``dbbardata``（``interval=d``），不走 BigQMT / xtquant；
 - **调度**：启动后立刻按交易日逐日回放，跑完结束（不做 16:00 循环）；
-- **区间**：``run(start_date, end_date)`` 两个 YYYYMMDD 字符串，ScriptTrader 按默认值反射成参数；
+- **区间**：``run(start_date, end_date, near_points)``。日期是 YYYYMMDD，``near_points`` 是均线上下偏离的百分点（默认 1 = ±1%）。ScriptTrader 按默认值反射成参数；
 - **名称**：只通过 ``main_engine.get_contract`` 读取 vnpy_xt 连接时已推送的合约名。名称含 ST 的按当前名称剔除；
 - **落库**：写入 SqlApp 的 ``stock_near_ma``，``sector_name=沪深A股``，同日同板块整日覆盖。
 
@@ -212,6 +212,7 @@ def _score_one_day(
     name_map: dict[str, str],
     trade_date: str,
     window_start: dict[str, str],
+    near_threshold: float = ma.NEAR_THRESHOLD,
 ) -> list[dict[str, Any]]:
     """对单个交易日 T 打分，返回排序后的前 ``TOP_N``。"""
     scored: list[dict[str, Any]] = []
@@ -221,7 +222,12 @@ def _score_one_day(
         if bars.loc[:trade_date, "close"].dropna().size < ma.MIN_BARS:
             continue
         info: dict[str, Any] | None = ma._score_symbol(
-            bars["close"], bars["high"], bars["low"], trade_date, window_start
+            bars["close"],
+            bars["high"],
+            bars["low"],
+            trade_date,
+            window_start,
+            near_threshold,
         )
         if info is None:
             continue
@@ -252,6 +258,7 @@ def _run_hist(
     engine: ScriptEngine,
     start_date: str,
     end_date: str,
+    near_threshold: float = ma.NEAR_THRESHOLD,
 ) -> None:
     """按 ``start_date``～``end_date`` 逐日回放并落库。"""
     sql_engine: SqlEngine | None = engine.main_engine.get_engine(APP_NAME)
@@ -319,7 +326,7 @@ def _run_hist(
             )
             return
         top: list[dict[str, Any]] = _score_one_day(
-            engine, series_map, name_map, trade_date, window_start
+            engine, series_map, name_map, trade_date, window_start, near_threshold
         )
         # 先删掉该日该板块的旧行再写入；当天一只都没有时也删，避免重跑留下上次的结果。
         ma._save_results(sql_engine, driver, trade_date, SECTOR_NAME, top, engine)
@@ -344,16 +351,19 @@ def run(
     engine: ScriptEngine,
     start_date: str = DEFAULT_START_DATE,
     end_date: str = DEFAULT_END_DATE,
+    near_points: float = ma.NEAR_POINTS,
 ) -> None:
-    """ScriptTrader 入口。两个参数都是 YYYYMMDD 字符串，界面按 str 列出。"""
+    """ScriptTrader 入口。日期是 YYYYMMDD；near_points 是均线上下偏离的百分点，1 = ±1%。"""
     start: str = _normalize_ymd(start_date)
     end: str = _normalize_ymd(end_date)
+    near_threshold: float = ma.points_to_threshold(near_points)
     engine.write_log(
         f"duckdb 历史回放启动：标的池={SECTOR_NAME}，"
-        f"start_date={start}，end_date={end}，数据源=vnpy.duckdb"
+        f"start_date={start}，end_date={end}，"
+        f"均线偏离 ±{float(near_points):g} 个点，数据源=vnpy.duckdb"
     )
     try:
-        _run_hist(engine, start, end)
+        _run_hist(engine, start, end, near_threshold)
     except Exception:  # noqa: BLE001 - 异常打日志后正常结束脚本
         engine.write_log(f"回放异常：\n{traceback.format_exc()}")
     engine.write_log("duckdb 历史回放结束")
@@ -374,6 +384,12 @@ def _cli_main() -> None:
     parser = argparse.ArgumentParser(description="duckdb 成本均线历史回放")
     parser.add_argument("start_date", nargs="?", default=DEFAULT_START_DATE)
     parser.add_argument("end_date", nargs="?", default=DEFAULT_END_DATE)
+    parser.add_argument(
+        "--near-points",
+        type=float,
+        default=ma.NEAR_POINTS,
+        help="均线上下偏离，单位是百分点，1 表示上下 1%%",
+    )
     args = parser.parse_args()
 
     event_engine = EventEngine()
@@ -393,6 +409,7 @@ def _cli_main() -> None:
             script_engine,
             start_date=args.start_date,
             end_date=args.end_date,
+            near_points=args.near_points,
         )
     finally:
         script_engine.script_active_flags[cli_name] = False

@@ -17,13 +17,21 @@ if TYPE_CHECKING:
     from vnpy_scripttrader.engine import ScriptEngine
 
 
-def run(engine: ScriptEngine) -> None:
-    """ScriptTrader 入口：立即执行一轮全市场选股后退出。"""
+def run(
+    engine: ScriptEngine,
+    near_points: float = all_ma.ma.NEAR_POINTS,
+) -> None:
+    """ScriptTrader 入口：立即执行一轮全市场选股后退出。
+
+    near_points：均线上下偏离，单位是百分点。1 = ±1%，默认 1。
+    """
+    near_threshold: float = all_ma.ma.points_to_threshold(near_points)
     engine.write_log(
-        f"全市场选股立即执行一轮，标的池={all_ma.SECTOR_NAME}，跑完即结束"
+        f"全市场选股立即执行一轮，标的池={all_ma.SECTOR_NAME}，"
+        f"均线偏离 ±{float(near_points):g} 个点，跑完即结束"
     )
     try:
-        all_ma._run_once(engine)  # noqa: SLF001 - 复用全市场单轮逻辑
+        all_ma._run_once(engine, near_threshold)  # noqa: SLF001 - 复用全市场单轮逻辑
     except Exception:  # noqa: BLE001 - 异常打日志后仍正常结束脚本
         engine.write_log(f"本轮执行异常：\n{traceback.format_exc()}")
     engine.write_log("全市场选股本轮结束")

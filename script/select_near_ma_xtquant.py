@@ -1,8 +1,9 @@
 """基于 5 个固定日期"成本均线"的选股脚本。
 
 对每个标的，分别计算从固定日期到最新交易日 T 的前复权收盘价均值作为一条均线，
-判断当天收盘价**或最低价**是否在 ``NEAR_THRESHOLD`` 内接近这些均线（两者任一落在
-带内即算靠近），按"接近越多 + 时间越久(天数越大)权重越大"打分 0-100，选前 ``TOP_N``
+判断当天收盘价**或最低价**是否在均线上下 ``NEAR_POINTS`` 个点内（默认 1 个点，
+即 ±1%；ScriptTrader 运行参数 ``near_points`` 可改），两者任一落在带内即算靠近，
+按"接近越多 + 时间越久(天数越大)权重越大"打分 0-100，选前 ``TOP_N``
 存入 SqlApp 数据库。结果保留"接近的均线有哪几根 + 每根天数"，按日期保存，历史数据
 全部保留、不做清理。
 
@@ -53,9 +54,10 @@ if TYPE_CHECKING:
 FIXED_DATES: list[str] = ["20220427", "20221031", "20240205", "20240918", "20250407"]
 # 标的可用前复权日线数据少于此值则不考虑（剔除上市太近、数据不足的新股）。
 MIN_BARS: int = 100
-# 接近标准：|close - ma| / ma <= NEAR_THRESHOLD 或 |low - ma| / ma <= NEAR_THRESHOLD
-# （T 日收盘价、最低价任一落在 ±NEAR_THRESHOLD 带内即算"靠近"）。
-NEAR_THRESHOLD: float = 0.01
+# 接近带宽，单位是百分点：1 = 均线上下 1%。运行时由 near_points 覆盖。
+# 判定：|close - ma| / ma <= 带宽，或 |low - ma| / ma <= 带宽（任一即可）。
+NEAR_POINTS: float = 1.0
+NEAR_THRESHOLD: float = NEAR_POINTS / 100.0
 # 近 N 个交易日（不含 T）若收盘跌穿该均线（低于均线超过 BREAK_THRESHOLD），
 # 即使 T 日又回到均线附近也不算接近——跌穿后反抽不算有效贴近。
 BREAK_LOOKBACK: int = 20
@@ -92,6 +94,14 @@ WEIGHT_MODE: str = "days"
 RUN_HOUR: int = 16
 RUN_MINUTE: int = 0
 
+
+
+def points_to_threshold(near_points: float) -> float:
+    """把「几个点」换成价格比例。1 个点 = 均线上下 1%。"""
+    points: float = float(near_points)
+    if points < 0:
+        raise ValueError(f"near_points 不能为负，收到 {near_points}")
+    return points / 100.0
 
 
 def _weight(days: int) -> float:
@@ -319,6 +329,7 @@ def _score_symbol(
     low: pd.Series,
     trade_date: str,
     window_start: dict[str, str],
+    near_threshold: float = NEAR_THRESHOLD,
 ) -> dict[str, Any] | None:
     """计算单标的的打分。
 
@@ -366,9 +377,9 @@ def _score_symbol(
             continue
         weight: float = _weight(n)
         valid_weight_total += weight
-        # 收盘价、最低价任一落在 ±NEAR_THRESHOLD 带内即算"靠近"。
-        near_close: bool = abs(close_t - ma) / ma <= NEAR_THRESHOLD
-        near_low: bool = abs(low_t - ma) / ma <= NEAR_THRESHOLD
+        # 收盘价、最低价任一落在带内即算"靠近"。
+        near_close: bool = abs(close_t - ma) / ma <= near_threshold
+        near_low: bool = abs(low_t - ma) / ma <= near_threshold
         if near_close or near_low:
             if _broke_below_ma(valid, trade_date):
                 continue
@@ -464,6 +475,7 @@ def _run_sector(
     sql_engine: SqlEngine,
     driver: str,
     sector_name: str,
+    near_threshold: float = NEAR_THRESHOLD,
 ) -> None:
     """对单个板块执行原有选股流程。"""
     # B. 标的池：xtquant 中的申万行业当前成分，排除 ST。
@@ -528,7 +540,12 @@ def _run_sector(
             skipped_few_bars += 1
             continue
         info: dict[str, Any] | None = _score_symbol(
-            bars["close"], bars["high"], bars["low"], trade_date, window_start
+            bars["close"],
+            bars["high"],
+            bars["low"],
+            trade_date,
+            window_start,
+            near_threshold,
         )
         if info is None:
             # 区分"未腰斩被剔除"与"无均线接近/数据问题"：仅在腰斩过滤开启时，
@@ -565,12 +582,15 @@ def _run_sector(
 def _run_once(
     engine: ScriptEngine,
     target_sector_name: str = TARGET_SECTOR_NAME,
+    near_threshold: float = NEAR_THRESHOLD,
 ) -> None:
     """按配置顺序逐个板块执行一次选股。
 
     参数：
       target_sector_name  逗号分隔的板块名称串，未传时取模块常量 TARGET_SECTOR_NAME
+      near_threshold      均线上下偏离比例，1 个点对应 0.01
     """
+    engine.write_log(f"均线偏离 ±{near_threshold:.2%}")
     sql_engine: SqlEngine | None = engine.main_engine.get_engine(APP_NAME)
     if sql_engine is None:
         raise RuntimeError(
@@ -598,7 +618,9 @@ def _run_once(
             return
         engine.write_log(f"开始处理板块 {index}/{total}：{sector_name}")
         try:
-            _run_sector(engine, sql_engine, driver, sector_name)
+            _run_sector(
+                engine, sql_engine, driver, sector_name, near_threshold
+            )
         except Exception as exc:  # noqa: BLE001 - 单板块失败继续处理其他板块
             engine.write_log(f"板块“{sector_name}”处理异常：{exc}")
 
@@ -606,6 +628,7 @@ def _run_once(
 def run(
     engine: ScriptEngine,
     target_sector_name: str = TARGET_SECTOR_NAME,
+    near_points: float = NEAR_POINTS,
 ) -> None:
     """ScriptTrader 策略入口：每个交易日 16:00 循环执行选股。
 
@@ -616,10 +639,12 @@ def run(
 
     参数：
       target_sector_name  逗号分隔的板块名称串，未传时取模块常量 TARGET_SECTOR_NAME
+      near_points         均线上下偏离，单位是百分点。1 = ±1%，默认 1
     """
+    near_threshold: float = points_to_threshold(near_points)
     engine.write_log(
         f"选股调度启动：每交易日 {RUN_HOUR:02d}:{RUN_MINUTE:02d} 执行，"
-        f"非交易日跳过，等待首个触发点..."
+        f"均线偏离 ±{float(near_points):g} 个点，非交易日跳过，等待首个触发点..."
     )
     while engine.is_active():
         wake_at: datetime = _next_run_dt(datetime.now())
@@ -633,7 +658,7 @@ def run(
             continue
 
         try:
-            _run_once(engine, target_sector_name)
+            _run_once(engine, target_sector_name, near_threshold)
         except Exception:  # noqa: BLE001 - 单轮失败不中断调度
             engine.write_log(f"本轮执行异常：\n{traceback.format_exc()}")
         # 循环回到顶部，计算下一个 16:00（自然顺延到次日）。

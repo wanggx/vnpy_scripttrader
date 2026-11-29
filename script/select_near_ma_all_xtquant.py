@@ -73,8 +73,12 @@ def _filter_universe(
     return market_data.filter_universe(engine, stock_codes, exclude_st=ma.EXCLUDE_ST)
 
 
-def _run_once(engine: ScriptEngine) -> None:
+def _run_once(
+    engine: ScriptEngine,
+    near_threshold: float = ma.NEAR_THRESHOLD,
+) -> None:
     """对沪深 A 股全市场执行一次选股。"""
+    engine.write_log(f"均线偏离 ±{near_threshold:.2%}")
     sql_engine: SqlEngine | None = engine.main_engine.get_engine(APP_NAME)
     if sql_engine is None:
         raise RuntimeError(
@@ -146,7 +150,12 @@ def _run_once(engine: ScriptEngine) -> None:
             skipped_few_bars += 1
             continue
         info: dict[str, Any] | None = ma._score_symbol(
-            bars["close"], bars["high"], bars["low"], trade_date, window_start
+            bars["close"],
+            bars["high"],
+            bars["low"],
+            trade_date,
+            window_start,
+            near_threshold,
         )
         if info is None:
             if ma.REQUIRE_HALVED and ma._is_halved(
@@ -179,11 +188,16 @@ def _run_once(engine: ScriptEngine) -> None:
     engine.write_log(f"全市场“{SECTOR_NAME}”选股完成")
 
 
-def run(engine: ScriptEngine) -> None:
-    """ScriptTrader 策略入口：每个交易日 16:00 对全市场 A 股执行选股。"""
+def run(engine: ScriptEngine, near_points: float = ma.NEAR_POINTS) -> None:
+    """ScriptTrader 策略入口：每个交易日 16:00 对全市场 A 股执行选股。
+
+    near_points：均线上下偏离，单位是百分点。1 = ±1%，默认 1。
+    """
+    near_threshold: float = ma.points_to_threshold(near_points)
     engine.write_log(
         f"全市场选股调度启动：每交易日 {ma.RUN_HOUR:02d}:{ma.RUN_MINUTE:02d} 执行，"
-        f"标的池={SECTOR_NAME}，数据源=大QMT RPC，非交易日跳过，等待首个触发点..."
+        f"标的池={SECTOR_NAME}，均线偏离 ±{float(near_points):g} 个点，"
+        f"数据源=大QMT RPC，非交易日跳过，等待首个触发点..."
     )
     while engine.is_active():
         wake_at: datetime = market_data.next_run_dt(
@@ -199,7 +213,7 @@ def run(engine: ScriptEngine) -> None:
             continue
 
         try:
-            _run_once(engine)
+            _run_once(engine, near_threshold)
         except Exception:  # noqa: BLE001 - 单轮失败不中断调度
             engine.write_log(f"本轮执行异常：\n{traceback.format_exc()}")
     engine.write_log("全市场选股调度已停止")
