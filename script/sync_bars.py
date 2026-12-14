@@ -401,14 +401,19 @@ def db_ends(conn, period: str, codes: list[str]) -> dict[str, datetime]:
 
 
 def write_rows(conn, rows: pd.DataFrame) -> int:
-    """整批 ``INSERT OR REPLACE``（主键幂等）。"""
+    """整批 ``INSERT OR REPLACE``（主键幂等）。
+
+    湖模式下这条 INSERT 会转到 parquet，不再包事务：事务里重建视图会触发
+    DuckDB 的 Catalog write-write conflict。
+    """
     if rows.empty:
         return 0
     cursor = conn.cursor()
+    registered = False
     try:
         cursor.register("staging", rows)
-        cursor.execute("BEGIN TRANSACTION")
-        cursor.execute(
+        registered = True
+        result = cursor.execute(
             """
             INSERT OR REPLACE INTO dbbardata
             (symbol, exchange, datetime, interval, volume, turnover,
@@ -418,12 +423,13 @@ def write_rows(conn, rows: pd.DataFrame) -> int:
             FROM staging
             """
         )
-        cursor.execute("COMMIT")
-    except Exception:
-        cursor.execute("ROLLBACK")
-        raise
+        # DuckDB：未取完的结果会占住连接，unregister/close 会报 ResourceInUse。
+        fetchall = getattr(result, "fetchall", None)
+        if callable(fetchall):
+            fetchall()
     finally:
-        cursor.unregister("staging")
+        if registered:
+            cursor.unregister("staging")
         cursor.close()
     return len(rows)
 
@@ -449,11 +455,23 @@ def upsert_overview(conn, period: str, codes: list[str]) -> None:
 
 
 def rebuild_overview(conn, period: str) -> None:
-    """整表重建该周期的 overview（一条 SQL，比逐标的刷新快得多）。"""
+    """整表重建该周期的 overview。
+
+    湖模式下从 ``interval=…`` 分区文件独立聚合写入，避免在主连接上对
+    ``dbbardata`` 视图做全表 ``GROUP BY``（六百万行时会冒 TProtocolException）。
+    """
+    interval = DB_INTERVAL[period]
+    adapter = getattr(conn, "_adapter", None)
+    rebuild = getattr(adapter, "rebuild_bar_overview", None)
+    if callable(rebuild) and getattr(adapter, "_use_lake", False):
+        count = rebuild(interval)
+        log(f"  湖聚合写入 dbbaroverview({interval}) {count} 只")
+        return
+
     cursor = conn.cursor()
     try:
         cursor.execute("BEGIN TRANSACTION")
-        cursor.execute("DELETE FROM dbbaroverview WHERE interval = ?", [DB_INTERVAL[period]])
+        cursor.execute("DELETE FROM dbbaroverview WHERE interval = ?", [interval])
         cursor.execute(
             """
             INSERT INTO dbbaroverview (symbol, exchange, interval, count, start, "end")
@@ -462,7 +480,7 @@ def rebuild_overview(conn, period: str) -> None:
             FROM dbbardata WHERE interval = ?
             GROUP BY symbol, exchange, interval
             """,
-            [DB_INTERVAL[period]],
+            [interval],
         )
         cursor.execute("COMMIT")
     except Exception:
@@ -773,7 +791,13 @@ def execute(args: argparse.Namespace) -> int:
         else:
             for period in periods:
                 log(f"整表重建 dbbaroverview({DB_INTERVAL[period]}) …")
-                rebuild_overview(conn, period)
+                try:
+                    rebuild_overview(conn, period)
+                except Exception as ex:  # noqa: BLE001 - 收尾失败不吞掉前面已写入的数据
+                    log(
+                        f"重建 overview({DB_INTERVAL[period]}) 失败："
+                        f"{type(ex).__name__}: {ex}（本批 upsert 的 overview 仍可用）"
+                    )
                 report_gaps(conn, period, codes, last_day)
 
     return 0

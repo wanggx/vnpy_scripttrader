@@ -71,18 +71,34 @@ class ScriptManager(QtWidgets.QWidget):
         self.script_table.setSelectionBehavior(
             self.script_table.SelectionBehavior.SelectRows
         )
+        # 路径列常被截断；中间省略更易看出文件名，完整路径靠 tooltip
+        self.script_table.setTextElideMode(QtCore.Qt.TextElideMode.ElideMiddle)
 
         header: QtWidgets.QHeaderView = self.script_table.horizontalHeader()
-        # 全部列用 Interactive：用户可手动拖动列宽；最后一列 Stretch 占满剩余宽度
-        header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(True)
+        # 名称/路径/参数可拖；操作列按按钮定宽，不跟 Stretch 被挤乱
+        header.setSectionResizeMode(
+            self.COL_NAME, QtWidgets.QHeaderView.ResizeMode.Interactive
+        )
+        header.setSectionResizeMode(
+            self.COL_PATH, QtWidgets.QHeaderView.ResizeMode.Stretch
+        )
+        header.setSectionResizeMode(
+            self.COL_PARAM, QtWidgets.QHeaderView.ResizeMode.Interactive
+        )
+        header.setSectionResizeMode(
+            self.COL_STATUS, QtWidgets.QHeaderView.ResizeMode.Fixed
+        )
+        header.setSectionResizeMode(
+            self.COL_OPS, QtWidgets.QHeaderView.ResizeMode.Fixed
+        )
+        header.setStretchLastSection(False)
 
-        # 初始列宽
+        # 初始列宽（操作列 = 4×定宽按钮 + 间距边距）
         self.script_table.setColumnWidth(self.COL_NAME, 120)
         self.script_table.setColumnWidth(self.COL_PATH, 280)
         self.script_table.setColumnWidth(self.COL_PARAM, 200)
-        self.script_table.setColumnWidth(self.COL_STATUS, 80)
-        self.script_table.setColumnWidth(self.COL_OPS, 240)
+        self.script_table.setColumnWidth(self.COL_STATUS, 72)
+        self.script_table.setColumnWidth(self.COL_OPS, ScriptOpsWidget.COLUMN_WIDTH)
 
         left_panel: QtWidgets.QWidget = QtWidgets.QWidget()
         left_vbox: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout(left_panel)
@@ -153,7 +169,11 @@ class ScriptManager(QtWidgets.QWidget):
         self.row_map[script_name] = row
 
         self.script_table.setItem(row, self.COL_NAME, QtWidgets.QTableWidgetItem(script_name))
-        self.script_table.setItem(row, self.COL_PATH, QtWidgets.QTableWidgetItem(data["script_path"]))
+
+        path_text: str = str(data.get("script_path") or "")
+        path_item: QtWidgets.QTableWidgetItem = QtWidgets.QTableWidgetItem(path_text)
+        path_item.setToolTip(path_text)
+        self.script_table.setItem(row, self.COL_PATH, path_item)
 
         param_item: QtWidgets.QTableWidgetItem = QtWidgets.QTableWidgetItem()
         self.script_table.setItem(row, self.COL_PARAM, param_item)
@@ -169,6 +189,14 @@ class ScriptManager(QtWidgets.QWidget):
     def update_row(self, script_name: str, data: dict) -> None:
         """更新某行的参数与状态。"""
         row: int = self.row_map[script_name]
+
+        path_text: str = str(data.get("script_path") or "")
+        path_item: QtWidgets.QTableWidgetItem | None = self.script_table.item(
+            row, self.COL_PATH
+        )
+        if path_item is not None and path_text:
+            path_item.setText(path_text)
+            path_item.setToolTip(path_text)
 
         params: dict = data.get("parameters", {})
         param_str: str = ", ".join(f"{k}={v}" for k, v in params.items())
@@ -227,6 +255,12 @@ class ScriptManager(QtWidgets.QWidget):
 class ScriptOpsWidget(QtWidgets.QWidget):
     """表格「操作」单元格内的按钮组。"""
 
+    BUTTON_WIDTH: int = 52
+    BUTTON_SPACING: int = 4
+    MARGIN: int = 4
+    # 4 按钮 + 3 间距 + 左右边距
+    COLUMN_WIDTH: int = BUTTON_WIDTH * 4 + BUTTON_SPACING * 3 + MARGIN * 2
+
     def __init__(
         self,
         script_manager: ScriptManager,
@@ -256,13 +290,23 @@ class ScriptOpsWidget(QtWidgets.QWidget):
         self.remove_button: QtWidgets.QPushButton = QtWidgets.QPushButton("移除")
         self.remove_button.clicked.connect(self.remove_script)
 
+        for button in (
+            self.start_button,
+            self.stop_button,
+            self.edit_button,
+            self.remove_button,
+        ):
+            button.setFixedWidth(self.BUTTON_WIDTH)
+
         hbox: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
-        hbox.setContentsMargins(0, 0, 0, 0)
+        hbox.setContentsMargins(self.MARGIN, 0, self.MARGIN, 0)
+        hbox.setSpacing(self.BUTTON_SPACING)
         hbox.addWidget(self.start_button)
         hbox.addWidget(self.stop_button)
         hbox.addWidget(self.edit_button)
         hbox.addWidget(self.remove_button)
         self.setLayout(hbox)
+        self.setFixedWidth(self.COLUMN_WIDTH)
 
     def update_state(self, trading: bool) -> None:
         """"""
