@@ -599,10 +599,20 @@ def download_range(
         xtdata.download_history_data2(codes, period, start_text, end_text)
 
 
-def gap_start(have: datetime | None, range_start: datetime) -> datetime:
-    """本次要读的起点：库里最后一根的当天（防当天只写了一半），不早于区间起点。"""
+def gap_start(
+    have: datetime | None,
+    range_start: datetime,
+    range_end: datetime | None = None,
+) -> datetime:
+    """本次要读的起点：库里最后一根的当天（防当天只写了一半），不早于区间起点。
+
+    若 overview/库尾已经**晚于**本次 ``--end``（中间挖洞补历史），必须从区间起点
+    整段重读；否则起点会被推到库尾之后，和 ``range_end`` 倒置，读空、写入 0 行。
+    """
     floor = range_start.replace(tzinfo=None)
     if have is None:
+        return floor
+    if range_end is not None and have.date() > range_end.date():
         return floor
     start = datetime(have.year, have.month, have.day)
     return max(start, floor)
@@ -655,7 +665,11 @@ def fill_period(
         payload: dict = {}
         groups: dict[tuple[date, str], list[str]] = {}
         for code in batch:
-            start = gap_start(in_db.get(code) or overview.get(code), range_start)
+            start = gap_start(
+                in_db.get(code) or overview.get(code),
+                range_start,
+                range_end,
+            )
             code_adjust = "none" if code in QMT_INDEX_SYMBOLS else adjust
             groups.setdefault((start.date(), code_adjust), []).append(code)
 
