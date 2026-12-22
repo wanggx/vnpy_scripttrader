@@ -34,6 +34,7 @@ def main() -> None:
         count=-1,
         dividend_type=ma.DIVIDEND_TYPE,
         fill_data=False,
+        subscribe=False,
     )
     raw = data.get(code)
     if raw is None or len(raw) == 0:

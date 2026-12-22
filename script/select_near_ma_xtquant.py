@@ -207,7 +207,8 @@ def _load_bar_series(
     """分批读取全池前复权收盘价/最高价/最低价，返回 ``{code: DataFrame}``。
 
     先 ``count=1`` 探覆盖并只对缺目标日的标的分批补数，再一次
-    ``get_market_data_ex`` 读全区间。用户停止返回 None。
+    ``get_market_data_ex`` 读全区间。读数只取本地已下载日线，
+    ``subscribe=False``。用户停止返回 None。
     """
     if not _download_today(engine, universe, end_time):
         return None
@@ -235,6 +236,7 @@ def _load_bar_series(
             count=-1,
             dividend_type=DIVIDEND_TYPE,
             fill_data=False,
+            subscribe=False,
         )
         for code, df in data.items():
             if df is None or len(df) == 0:

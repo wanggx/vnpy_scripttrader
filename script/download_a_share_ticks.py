@@ -93,6 +93,7 @@ def read_batch(codes: list[str], day: str) -> dict[str, pd.DataFrame]:
         start_time=day,
         end_time=day,
         count=-1,
+        subscribe=False,
     )
     return data or {}
 

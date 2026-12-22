@@ -60,6 +60,7 @@ def main() -> None:
         count=-1,
         dividend_type=ma.DIVIDEND_TYPE,
         fill_data=False,
+        subscribe=False,
     )
     df = data.get(code)
     if df is None or len(df) == 0:

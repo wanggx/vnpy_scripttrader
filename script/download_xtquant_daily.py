@@ -80,7 +80,11 @@ def get_last_bar_dates(
     stock_codes: list[str],
     end_date: str,
 ) -> dict[str, str] | None:
-    """读取各标的最后一根前复权日线日期。用户停止时返回 None。"""
+    """读取各标的最后一根前复权日线日期。用户停止时返回 None。
+
+    覆盖探查只读本地已下载日线，显式 ``subscribe=False``，避免把标的留在
+    大 QMT 的常驻订阅池里。
+    """
     last_dates: dict[str, str] = {}
     total: int = len(stock_codes)
 
@@ -99,6 +103,7 @@ def get_last_bar_dates(
             count=1,
             dividend_type=DIVIDEND_TYPE,
             fill_data=False,
+            subscribe=False,
         )
         for code in batch:
             df = data.get(code)

@@ -122,6 +122,7 @@ def load_ohlcv_series(
 
     默认先按 ``count=1`` 探各标的本地末根日期、只对缺 ``end_time`` 的标的小批次
     补数，再一次 ``get_market_data_ex`` 读全区间（禁止一次丢全市场 download）。
+    读数只取本地已下载日线，``subscribe=False``。
 
     ``fields`` 决定读哪些列（只要收盘价可传 ``("close",)`` 省带宽），
     ``dividend_type`` 为复权方式（front/back/none）。
@@ -160,6 +161,7 @@ def load_ohlcv_series(
             count=-1,
             dividend_type=dividend_type,
             fill_data=False,
+            subscribe=False,
         )
         for code, df in data.items():
             if df is None or len(df) == 0:
