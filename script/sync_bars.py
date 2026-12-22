@@ -664,12 +664,17 @@ def fill_period(
         ready: list[str] = []
         payload: dict = {}
         groups: dict[tuple[date, str], list[str]] = {}
+        # 库尾已超过本次 --end：中间挖洞回补，QMT 本地缓存也可能是薄的，
+        # 不能只按「是否盖到 last_day」决定要不要 download（有日期无根数也会漏）。
+        force_download: set[str] = set()
         for code in batch:
-            start = gap_start(
-                in_db.get(code) or overview.get(code),
-                range_start,
-                range_end,
-            )
+            have = in_db.get(code) or overview.get(code)
+            start = gap_start(have, range_start, range_end)
+            if (
+                have is not None
+                and have.date() > range_end.date()
+            ):
+                force_download.add(code)
             code_adjust = "none" if code in QMT_INDEX_SYMBOLS else adjust
             groups.setdefault((start.date(), code_adjust), []).append(code)
 
@@ -683,7 +688,11 @@ def fill_period(
                 failed += 1
                 part = {}
 
-            short = [code for code in group if (frame_max_date(part.get(code)) or date.min) < last_day]
+            short = [
+                code for code in group
+                if code in force_download
+                or (frame_max_date(part.get(code)) or date.min) < last_day
+            ]
             if short:
                 for down_at in range(0, len(short), DOWNLOAD_BATCH):
                     chunk = short[down_at:down_at + DOWNLOAD_BATCH]
